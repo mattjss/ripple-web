@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>Ripple</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+    canvas { display: block; width: 100vw; height: 100vh; touch-action: none; }
+    #ui {
+      position: fixed; inset: 0;
+      display: flex; flex-direction: column; align-items: center; justify-content: flex-end;
+      padding-bottom: 48px; gap: 14px;
+      pointer-events: none;
+    }
+    #hint {
+      font-family: 'SF Mono', ui-monospace, monospace;
+      font-size: 10px; font-weight: 300; letter-spacing: 0.12em;
+      color: rgba(255,255,255,0.45);
+      transition: opacity 0.5s;
+    }
+    #hint.gone { opacity: 0; }
+    #dots { display: flex; gap: 8px; align-items: center; pointer-events: all; }
+    .dot {
+      width: 5px; height: 5px; border-radius: 50%;
+      background: rgba(255,255,255,0.22);
+      border: none; cursor: pointer; padding: 0;
+      transition: width 0.15s, height 0.15s, background 0.15s;
+    }
+    .dot.active { width: 7px; height: 7px; background: rgba(255,255,255,0.75); }
+  </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui">
+  <span id="hint">tap · drag · ripple</span>
+  <div id="dots"></div>
+</div>
+<script>
+  const IMAGES = [
+    'images/jellyfish.jpg',
+    'images/frame_art.png',
+    'images/nakamojo.jpg',
+    'images/woodie.png',
+  ];
+  const MAX_RIPPLES = 24;
+
+  const canvas = document.getElementById('c');
+  const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+
+  // ── Shaders ────────────────────────────────────────────────────────────────
+
+  const VS = `
+    attribute vec2 aPos;
+    varying   vec2 vUV;
+    void main() {
+      vUV         = aPos * 0.5 + 0.5;
+      gl_Position = vec4(aPos, 0.0, 1.0);
+    }
+  `;
+
+  const FS = `
+    precision highp float;
+    varying vec2      vUV;
+    uniform sampler2D uTex;
+    uniform vec2      uRes;
+    uniform vec2      uImgSize;
+    uniform float     uTime;
+    uniform int       uCount;
+    uniform vec3      uRipples[24];
+
+    void main() {
+      // Screen pixel position in DOM space (y-down)
+      vec2 pos = vec2(vUV.x * uRes.x, (1.0 - vUV.y) * uRes.y);
+
+      // Accumulate displacement from all active ripples
+      vec2 disp = vec2(0.0);
+      for (int i = 0; i < 24; i++) {
+        if (i < uCount) {
+          float age = uTime - uRipples[i].z;
+          if (age > 0.0 && age < 2.6) {
+            vec2  center       = uRipples[i].xy;
+            float dist         = length(pos - center);
+            float waveFront    = 380.0 * age;
+            float distFromFront = dist - waveFront;
+            float reach        = 91.0;
+            if (dist >= 1.0 && abs(distFromFront) < reach) {
+              float timeFade = exp(-age * 2.0);
+              float distFade = exp(-dist * 0.0025);
+              float window   = 1.0 - smoothstep(0.0, reach, abs(distFromFront));
+              float wave     = sin((distFromFront / 26.0) * 6.28318)
+                             * 22.0 * timeFade * distFade * window;
+              disp += normalize(pos - center) * wave;
+            }
+          }
+        }
+      }
+
+      // Cover transform: map displaced screen position to image UV
+      vec2  newPos = pos + disp;
+      float scale  = max(uRes.x / uImgSize.x, uRes.y / uImgSize.y);
+      vec2  offset = (uRes - uImgSize * scale) * 0.5;
+      vec2  imgPos = (newPos - offset) / scale;
+      vec2  texUV  = clamp(
+        vec2(imgPos.x / uImgSize.x, 1.0 - imgPos.y / uImgSize.y),
+        0.0, 1.0
+      );
+
+      gl_FragColor = texture2D(uTex, texUV);
+    }
+  `;
+
+  // ── GL setup ───────────────────────────────────────────────────────────────
+
+  function compile(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+      console.error(gl.getShaderInfoLog(s));
+    return s;
+  }
+
+  const prog = gl.createProgram();
+  gl.attachShader(prog, compile(gl.VERTEX_SHADER, VS));
+  gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FS));
+  gl.linkProgram(prog);
+  gl.useProgram(prog);
+
+  // Fullscreen quad
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+  const aPosLoc = gl.getAttribLocation(prog, 'aPos');
+  gl.enableVertexAttribArray(aPosLoc);
+  gl.vertexAttribPointer(aPosLoc, 2, gl.FLOAT, false, 0, 0);
+
+  // Uniform locations
+  const uTex     = gl.getUniformLocation(prog, 'uTex');
+  const uRes     = gl.getUniformLocation(prog, 'uRes');
+  const uImgSize = gl.getUniformLocation(prog, 'uImgSize');
+  const uTime    = gl.getUniformLocation(prog, 'uTime');
+  const uCount   = gl.getUniformLocation(prog, 'uCount');
+  const uRipples = Array.from({ length: MAX_RIPPLES }, (_, i) =>
+    gl.getUniformLocation(prog, `uRipples[${i}]`)
+  );
+
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+
+  // ── Texture loading ────────────────────────────────────────────────────────
+
+  function loadTexture(src) {
+    return new Promise(resolve => {
+      const tex = gl.createTexture();
+      const img = new Image();
+      img.onload = () => {
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        resolve({ tex, w: img.naturalWidth, h: img.naturalHeight });
+      };
+      img.src = src;
+    });
+  }
+
+  // ── State ──────────────────────────────────────────────────────────────────
+
+  let textures     = [];
+  let imageIndex   = 0;
+  let ripples      = [];
+  let lastPos      = null;
+  let hasInteracted = false;
+  const t0         = performance.now() / 1000;
+
+  function now() { return performance.now() / 1000 - t0; }
+
+  function addRipple(x, y) {
+    const t = now();
+    ripples.push({ x, y, t });
+    ripples = ripples.filter(r => t - r.t < 2.7);
+    if (ripples.length > MAX_RIPPLES) ripples.splice(0, ripples.length - MAX_RIPPLES);
+  }
+
+  // ── Resize ─────────────────────────────────────────────────────────────────
+
+  function resize() {
+    const dpr = devicePixelRatio || 1;
+    canvas.width  = Math.round(innerWidth  * dpr);
+    canvas.height = Math.round(innerHeight * dpr);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+  }
+  addEventListener('resize', resize);
+  resize();
+
+  // ── Render loop ────────────────────────────────────────────────────────────
+
+  function render() {
+    requestAnimationFrame(render);
+
+    const t   = now();
+    const tex = textures[imageIndex];
+    if (!tex) return;
+
+    ripples = ripples.filter(r => t - r.t < 2.7);
+
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex.tex);
+
+    gl.uniform1i(uTex,     0);
+    gl.uniform2f(uRes,     innerWidth, innerHeight);
+    gl.uniform2f(uImgSize, tex.w, tex.h);
+    gl.uniform1f(uTime,    t);
+    gl.uniform1i(uCount,   ripples.length);
+    ripples.forEach((r, i) => gl.uniform3f(uRipples[i], r.x, r.y, r.t));
+
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  // ── Input ──────────────────────────────────────────────────────────────────
+
+  function eventPos(e) {
+    const rect = canvas.getBoundingClientRect();
+    const src  = e.touches ? e.touches[0] : e;
+    return { x: src.clientX - rect.left, y: src.clientY - rect.top };
+  }
+
+  function onStart(e) {
+    e.preventDefault();
+    if (!hasInteracted) {
+      hasInteracted = true;
+      document.getElementById('hint').classList.add('gone');
+    }
+    const p = eventPos(e);
+    lastPos = p;
+    addRipple(p.x, p.y);
+  }
+
+  function onMove(e) {
+    e.preventDefault();
+    if (!lastPos) return;
+    const p  = eventPos(e);
+    const dx = p.x - lastPos.x;
+    const dy = p.y - lastPos.y;
+    if (Math.hypot(dx, dy) > 22) {
+      addRipple(p.x, p.y);
+      lastPos = p;
+    }
+  }
+
+  function onEnd() { lastPos = null; }
+
+  canvas.addEventListener('mousedown',  onStart);
+  canvas.addEventListener('mousemove',  e => { if (e.buttons) onMove(e); });
+  canvas.addEventListener('mouseup',    onEnd);
+  canvas.addEventListener('touchstart', onStart, { passive: false });
+  canvas.addEventListener('touchmove',  onMove,  { passive: false });
+  canvas.addEventListener('touchend',   onEnd);
+
+  // ── Dot UI ─────────────────────────────────────────────────────────────────
+
+  const dotsEl = document.getElementById('dots');
+  IMAGES.forEach((_, i) => {
+    const btn = document.createElement('button');
+    btn.className = 'dot' + (i === 0 ? ' active' : '');
+    btn.addEventListener('click', () => {
+      imageIndex = i;
+      dotsEl.querySelectorAll('.dot').forEach((d, j) => {
+        d.className = 'dot' + (j === i ? ' active' : '');
+      });
+      addRipple(innerWidth * 0.5, innerHeight * 0.45);
+    });
+    dotsEl.appendChild(btn);
+  });
+
+  // ── Auto-seed ──────────────────────────────────────────────────────────────
+
+  function seed() {
+    const w = innerWidth, h = innerHeight;
+    setTimeout(() => addRipple(w * 0.38, h * 0.42),  300);
+    setTimeout(() => addRipple(w * 0.62, h * 0.55), 1000);
+    setTimeout(() => addRipple(w * 0.50, h * 0.30), 1650);
+  }
+
+  // ── Boot ───────────────────────────────────────────────────────────────────
+
+  Promise.all(IMAGES.map(loadTexture)).then(ts => {
+    textures = ts;
+    seed();
+    render();
+  });
+</script>
+</body>
+</html>
